@@ -1,98 +1,147 @@
 package main
 
 import (
-	"charm.land/bubbles/v2/help"
-	"charm.land/bubbles/v2/key"
-	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
 	"fmt"
 	"time"
+
+	"charm.land/bubbles/v2/key"
+	"charm.land/bubbles/v2/list"
+	tea "charm.land/bubbletea/v2"
 )
 
 type model struct {
-	keys       keyMap
-	help       help.Model
-	inputStyle lipgloss.Style
-	choices    []string
-	selected   map[int]struct{}
-	cursor     int
-	date       string
+	styles        styles
+	darkBG        bool
+	width, height int
+	list          list.Model
+	appKeys       *appKeyMap
+	listKeys      *listKeyMap
+	delegateKeys  *delegateKeyMap
 }
 
 func initialModel() model {
-	time := time.Now()
-	return model{
-		keys:       keys,
-		help:       help.New(),
-		inputStyle: lipgloss.NewStyle().Foreground(lipgloss.Color("#FF75B7")),
-		choices: []string{
-			"Write some go",
-			"Drink water",
-			"Read for 30 minutes",
-			"Work out",
+	now := time.Now()
+	currentDate := fmt.Sprintf("%d-%d-%d", now.Year(), now.Month(), now.Day())
+
+	m := model{}
+	m.styles = newStyles(false)
+
+	delegateKeys := newDelegateKeyMap()
+	listKeys := newListKeyMap()
+	appKeys := newAppKeyMap()
+
+	delegate := newItemDelegate(delegateKeys, &m.styles)
+	habitList := list.New(
+		[]list.Item{
+			item{title: "Write some code"},
+			item{title: "Drink water"},
+			item{title: "Read for 30 minutes"},
+			item{title: "Work out"},
 		},
-		selected: make(map[int]struct{}),
-		date:     fmt.Sprintf("%d-%d-%d", time.Year(), time.Month(), time.Day()),
+		delegate, 0, 0,
+	)
+	habitList.Title = fmt.Sprintf("Habit Tracker - %s", currentDate)
+	habitList.Styles.Title = m.styles.title
+	habitList.AdditionalShortHelpKeys = func() []key.Binding {
+		return []key.Binding{
+			// appKeys.toggleHelp,
+			// appKeys.quit,
+		}
 	}
+	habitList.AdditionalFullHelpKeys = func() []key.Binding {
+		return []key.Binding{
+			listKeys.toggleSpinner,
+			listKeys.insertItem,
+			listKeys.toggleTitleBar,
+			listKeys.toggleStatusBar,
+			listKeys.togglePagination,
+		}
+	}
+
+	m.list = habitList
+	m.appKeys = appKeys
+	m.listKeys = listKeys
+	m.delegateKeys = delegateKeys
+
+	return m
 }
 
 func (m model) Init() tea.Cmd {
-	return nil
+	return tea.Batch(
+		tea.RequestBackgroundColor,
+	)
+}
+
+func (m *model) updateListProperties() {
+	h, v := m.styles.app.GetFrameSize()
+	m.list.SetSize(m.width-h, m.height-v)
+
+	m.styles = newStyles(m.darkBG)
+	m.list.Styles.Title = m.styles.title
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmds []tea.Cmd
 	switch msg := msg.(type) {
+	// case tea.WindowSizeMsg:
+	// If we set a width on the help menu it can gracefully truncate
+	// its view as needed.
+	// m.help.SetWidth(msg.Width)
+	case tea.BackgroundColorMsg:
+		m.darkBG = msg.IsDark()
+		m.updateListProperties()
+		return m, nil
+
 	case tea.WindowSizeMsg:
-		// If we set a width on the help menu it can gracefully truncate
-		// its view as needed.
-		m.help.SetWidth(msg.Width)
+		m.width, m.height = msg.Width, msg.Height
+		m.updateListProperties()
+		return m, nil
 
 	case tea.KeyPressMsg:
-		switch {
-		case key.Matches(msg, m.keys.Up):
-			if m.cursor > 0 {
-				m.cursor--
-			}
-		case key.Matches(msg, m.keys.Down):
-			if m.cursor < len(m.choices)-1 {
-				m.cursor++
-			}
-		case key.Matches(msg, m.keys.Select):
-			if _, ok := m.selected[m.cursor]; ok {
-				delete(m.selected, m.cursor)
-			} else {
-				m.selected[m.cursor] = struct{}{}
-			}
-		case key.Matches(msg, m.keys.Help):
-			m.help.ShowAll = !m.help.ShowAll
-		case key.Matches(msg, m.keys.Quit):
-			return m, tea.Quit
+		if m.list.FilterState() == list.Filtering {
+			break
 		}
 
+		switch {
+		case key.Matches(msg, m.listKeys.insertItem):
+			m.delegateKeys.remove.SetEnabled(true)
+			newItem := item{title: "test"}
+			insCmd := m.list.InsertItem(0, newItem)
+			statusCmd := m.list.NewStatusMessage(m.styles.statusMessage.Render("Added " + newItem.Title()))
+			return m, tea.Batch(insCmd, statusCmd)
+
+		case key.Matches(msg, m.listKeys.toggleSpinner):
+			cmd := m.list.ToggleSpinner()
+			return m, cmd
+
+		case key.Matches(msg, m.listKeys.toggleTitleBar):
+			v := !m.list.ShowTitle()
+			m.list.SetShowTitle(v)
+			m.list.SetShowFilter(v)
+			m.list.SetFilteringEnabled(v)
+			return m, nil
+
+		case key.Matches(msg, m.listKeys.toggleStatusBar):
+			m.list.SetShowStatusBar(!m.list.ShowStatusBar())
+			return m, nil
+
+		case key.Matches(msg, m.listKeys.togglePagination):
+			m.list.SetShowPagination(!m.list.ShowPagination())
+			return m, nil
+		}
 	}
-	return m, nil
+
+	// This will also call our delegate's update function.
+	newListModel, cmd := m.list.Update(msg)
+	m.list = newListModel
+	cmds = append(cmds, cmd)
+
+	return m, tea.Batch(cmds...)
 }
 
 func (m model) View() tea.View {
-	s := fmt.Sprintf("Habit tracker - %s\n", m.date)
+	v := tea.NewView(m.styles.app.Render(m.list.View()))
+	v.AltScreen = true
 
-	for i, choice := range m.choices {
-		cursor := " " // No cursor
-		if m.cursor == i {
-			cursor = ">"
-		}
-
-		checked := " " // Not selected
-		if _, ok := m.selected[i]; ok {
-			checked = "x"
-		}
-
-		s += fmt.Sprintf("%s [%s] %s\n", cursor, checked, choice)
-	}
-
-	s += "\nPress q to quit\n\n"
-
-	helpView := m.help.View(m.keys)
-
-	return tea.NewView(s + helpView)
+	return v
 }
